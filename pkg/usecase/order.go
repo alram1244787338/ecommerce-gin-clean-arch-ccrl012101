@@ -91,21 +91,14 @@ func (c *OrderUseCase) SaveOrder(ctx context.Context, userID, addressID uint) (u
 			return utils.PrependMessageToError(err, "failed to find all cart items")
 		}
 
-		var OrderPrice uint
 		// save all order lines
 		for _, cartItem := range cartItems {
-
-			if cartItem.DiscountPrice != 0 {
-				OrderPrice = cartItem.DiscountPrice
-			} else {
-				OrderPrice = cartItem.Price
-			}
 
 			orderLine := domain.OrderLine{
 				ProductItemID: cartItem.ProductItemId,
 				ShopOrderID:   shopOrder.ID,
 				Qty:           cartItem.Qty,
-				Price:         OrderPrice,
+				Price:         selectOrderLinePrice(cartItem),
 			}
 			err = trxRepo.SaveOrderLine(ctx, orderLine)
 			if err != nil {
@@ -130,13 +123,8 @@ func (c *OrderUseCase) FindUserShopOrder(ctx context.Context, userID uint,
 		return nil, utils.PrependMessageToError(err, "failed to find all shop orders by user id")
 	}
 
-	for i, order := range shopOrders {
-
-		address, err := c.userRepo.FindAddressByID(ctx, order.AddressID)
-		if err != nil {
-			return nil, utils.PrependMessageToError(err, "failed to get order address")
-		}
-		shopOrders[i].Address = address
+	if err := c.fillShopOrdersAddress(ctx, shopOrders); err != nil {
+		return nil, err
 	}
 
 	return shopOrders, nil
@@ -150,13 +138,8 @@ func (c *OrderUseCase) FindAllShopOrders(ctx context.Context, pagination request
 		return nil, utils.PrependMessageToError(err, "failed to find all shop orders")
 	}
 
-	for i, order := range shopOrders {
-
-		address, err := c.userRepo.FindAddressByID(ctx, order.AddressID)
-		if err != nil {
-			return nil, utils.PrependMessageToError(err, "failed to get order address")
-		}
-		shopOrders[i].Address = address
+	if err := c.fillShopOrdersAddress(ctx, shopOrders); err != nil {
+		return nil, err
 	}
 
 	return shopOrders, nil
@@ -175,12 +158,7 @@ func (c *OrderUseCase) FindOrderItems(ctx context.Context, shopOrderID uint,
 
 func (c *OrderUseCase) CancelOrder(ctx context.Context, shopOrderID uint) error {
 
-	shopOrder, err := c.orderRepo.FindShopOrderByShopOrderID(ctx, shopOrderID)
-	if err != nil {
-		return err
-	}
-
-	currentOrderStatus, err := c.orderRepo.FindOrderStatusByID(ctx, shopOrder.OrderStatusID)
+	shopOrder, currentOrderStatus, err := c.findShopOrderWithStatus(ctx, shopOrderID)
 	if err != nil {
 		return err
 	}
@@ -221,14 +199,8 @@ func (c *OrderUseCase) UpdateOrderStatus(ctx context.Context, shopOrderID, chang
 		return err
 	}
 
-	switch currentOrderStatus.Status {
-
-	case domain.StatusOrderPlaced: // if order status is placed then change status should be order delivered
-		if orderStatusChangeTo.Status != domain.StatusOrderDelivered {
-			return fmt.Errorf("order status is 'order placed' \nchange status should be 'order delivered'")
-		}
-	default:
-		return fmt.Errorf("order status %s can't change to %s ", currentOrderStatus.Status, orderStatusChangeTo.Status)
+	if err := validateOrderStatusChange(currentOrderStatus, orderStatusChangeTo); err != nil {
+		return err
 	}
 
 	err = c.orderRepo.UpdateShopOrderOrderStatus(ctx, shopOrder.ID, changeStatusID)
@@ -260,12 +232,7 @@ func (c *OrderUseCase) FindAllOrderReturns(ctx context.Context, pagination reque
 
 func (c *OrderUseCase) SubmitReturnRequest(ctx context.Context, returnDetails request.Return) error {
 
-	shopOrder, err := c.orderRepo.FindShopOrderByShopOrderID(ctx, returnDetails.ShopOrderID)
-	if err != nil {
-		return err
-	}
-
-	currentOrderStatus, err := c.orderRepo.FindOrderStatusByID(ctx, shopOrder.OrderStatusID)
+	shopOrder, currentOrderStatus, err := c.findShopOrderWithStatus(ctx, returnDetails.ShopOrderID)
 	if err != nil {
 		return err
 	}
@@ -417,4 +384,64 @@ func (c *OrderUseCase) UpdateReturnDetails(ctx context.Context, updateDetails re
 
 	log.Printf("successfully updated order return request for shop_order_id %v", shopOrder.ID)
 	return nil
+}
+
+// findShopOrderWithStatus loads a shop order together with its current order
+// status by shop order id, returning the repository errors unchanged.
+func (c *OrderUseCase) findShopOrderWithStatus(ctx context.Context,
+	shopOrderID uint) (domain.ShopOrder, domain.OrderStatus, error) {
+
+	shopOrder, err := c.orderRepo.FindShopOrderByShopOrderID(ctx, shopOrderID)
+	if err != nil {
+		return domain.ShopOrder{}, domain.OrderStatus{}, err
+	}
+
+	currentOrderStatus, err := c.orderRepo.FindOrderStatusByID(ctx, shopOrder.OrderStatusID)
+	if err != nil {
+		return domain.ShopOrder{}, domain.OrderStatus{}, err
+	}
+
+	return shopOrder, currentOrderStatus, nil
+}
+
+// fillShopOrdersAddress populates the address of each shop order in place.
+func (c *OrderUseCase) fillShopOrdersAddress(ctx context.Context, shopOrders []response.ShopOrder) error {
+
+	for i, order := range shopOrders {
+
+		address, err := c.userRepo.FindAddressByID(ctx, order.AddressID)
+		if err != nil {
+			return utils.PrependMessageToError(err, "failed to get order address")
+		}
+		shopOrders[i].Address = address
+	}
+
+	return nil
+}
+
+// validateOrderStatusChange verifies that an order in currentStatus is allowed
+// to transition to changeToStatus.
+func validateOrderStatusChange(currentStatus, changeToStatus domain.OrderStatus) error {
+
+	switch currentStatus.Status {
+
+	case domain.StatusOrderPlaced: // if order status is placed then change status should be order delivered
+		if changeToStatus.Status != domain.StatusOrderDelivered {
+			return fmt.Errorf("order status is 'order placed' \nchange status should be 'order delivered'")
+		}
+	default:
+		return fmt.Errorf("order status %s can't change to %s ", currentStatus.Status, changeToStatus.Status)
+	}
+
+	return nil
+}
+
+// selectOrderLinePrice returns the discount price of a cart item when it is
+// set, otherwise it falls back to the regular price.
+func selectOrderLinePrice(cartItem response.CartItem) uint {
+
+	if cartItem.DiscountPrice != 0 {
+		return cartItem.DiscountPrice
+	}
+	return cartItem.Price
 }
